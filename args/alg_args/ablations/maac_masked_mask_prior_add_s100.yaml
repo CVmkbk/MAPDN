@@ -12,9 +12,12 @@ alg_args:
   "graph_mask_path": null
   "edge_prior_path": null
   "attention_mode": "mask_prior"
-  "edge_prior_scale": 1.0
   "prior_bias_mode": "add"
   "prior_bias_eps": 1.0e-6
+  "beta_mode": "fixed"
+  "beta_init": 1.0
+  "beta_transform": "softplus"
+  "edge_prior_scale": 1.0
   "mask_fill_value": -1000000000.0
   "full_attention_fallback": True
   "symmetrize_mask": False

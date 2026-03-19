@@ -1,26 +1,31 @@
+import math
 import numpy as np
 import torch as th
 import torch.nn as nn
 import torch.nn.functional as F
 
-from utilities.graph_utils import load_graph
+from utilities.graph_utils import build_prior_bias_matrix, load_graph
 
 
 class MaskedAttentionCritic(nn.Module):
     """
-    MAAC critic with configurable structural attention.
+    MAAC critic with configurable structural attention and optional dynamic edge bias.
 
     Supported modes:
     - full:       reproduce vanilla MAAC full-attention.
     - mask:       sparse attention with a fixed binary mask.
-    - mask_prior: sparse attention with a fixed binary mask plus a static prior bias.
+    - mask_prior: sparse attention with a fixed binary mask plus a prior-derived bias.
 
-    The prior is injected at the logit level so the final edge weights are still
-    learned dynamically by the attention module.
+    Stage-2 extension:
+    the prior-derived bias enters attention logits as
+        logits_structured = logits_masked + beta * edge_bias
+    where beta can be fixed, a learnable scalar, or a learnable per-head scalar.
     """
 
     VALID_ATTENTION_MODES = {"full", "mask", "mask_prior"}
-    VALID_PRIOR_BIAS_MODES = {"add", "log"}
+    VALID_PRIOR_BIAS_MODES = {"add", "identity", "log", "zscore"}
+    VALID_BETA_MODES = {"fixed", "learnable_scalar", "learnable_head"}
+    VALID_BETA_TRANSFORMS = {"none", "softplus"}
 
     def __init__(self, args):
         super(MaskedAttentionCritic, self).__init__()
@@ -39,8 +44,7 @@ class MaskedAttentionCritic(nn.Module):
                 f"Choose from {sorted(self.VALID_ATTENTION_MODES)}."
             )
 
-        self.edge_prior_scale = float(getattr(args, "edge_prior_scale", 0.0))
-        self.prior_bias_mode = str(getattr(args, "prior_bias_mode", "add")).lower()
+        self.prior_bias_mode = str(getattr(args, "prior_bias_mode", "log")).lower()
         if self.prior_bias_mode not in self.VALID_PRIOR_BIAS_MODES:
             raise ValueError(
                 f"Unsupported prior_bias_mode={self.prior_bias_mode}. "
@@ -48,6 +52,22 @@ class MaskedAttentionCritic(nn.Module):
             )
         self.prior_bias_eps = float(getattr(args, "prior_bias_eps", 1e-6))
         self.mask_fill_value = float(getattr(args, "mask_fill_value", -1e9))
+
+        # Backward compatibility with v2 configs: edge_prior_scale still works as fixed beta.
+        default_beta = getattr(args, "beta_init", getattr(args, "edge_prior_scale", 0.0))
+        self.beta_init = float(default_beta)
+        self.beta_mode = str(getattr(args, "beta_mode", "fixed")).lower()
+        if self.beta_mode not in self.VALID_BETA_MODES:
+            raise ValueError(
+                f"Unsupported beta_mode={self.beta_mode}. "
+                f"Choose from {sorted(self.VALID_BETA_MODES)}."
+            )
+        self.beta_transform = str(getattr(args, "beta_transform", "softplus")).lower()
+        if self.beta_transform not in self.VALID_BETA_TRANSFORMS:
+            raise ValueError(
+                f"Unsupported beta_transform={self.beta_transform}. "
+                f"Choose from {sorted(self.VALID_BETA_TRANSFORMS)}."
+            )
 
         mask, prior = load_graph(
             n_agents=args.agent_num,
@@ -58,8 +78,17 @@ class MaskedAttentionCritic(nn.Module):
             symmetrize_mask=bool(getattr(args, "symmetrize_mask", False)),
             symmetrize_prior=bool(getattr(args, "symmetrize_prior", False)),
         )
+        prior_bias = build_prior_bias_matrix(
+            prior=prior,
+            mask=mask,
+            mode=self.prior_bias_mode,
+            eps=self.prior_bias_eps,
+        )
         self.register_buffer("full_adj_mask", th.tensor(mask, dtype=th.float32))
         self.register_buffer("full_edge_prior", th.tensor(prior, dtype=th.float32))
+        self.register_buffer("full_edge_bias", th.tensor(prior_bias, dtype=th.float32))
+
+        self._build_beta_parameter()
 
         self.critic_encoders = nn.ModuleList()
         self.critics = nn.ModuleList()
@@ -107,19 +136,61 @@ class MaskedAttentionCritic(nn.Module):
                 nn.Sequential(nn.Linear(self.hidden_dim, attend_dim), nn.LeakyReLU())
             )
 
+    def _safe_inverse_softplus(self, value: float) -> float:
+        value = float(max(value, 1e-6))
+        if value > 20:
+            return value
+        return math.log(math.expm1(value))
+
+    def _build_beta_parameter(self):
+        if self.beta_mode == "fixed":
+            self.register_buffer("beta_fixed", th.tensor(float(self.beta_init), dtype=th.float32))
+            self.beta_param = None
+            return
+
+        raw_init = self.beta_init
+        if self.beta_transform == "softplus":
+            raw_init = self._safe_inverse_softplus(self.beta_init)
+
+        if self.beta_mode == "learnable_scalar":
+            self.beta_param = nn.Parameter(th.tensor(float(raw_init), dtype=th.float32))
+        else:
+            self.beta_param = nn.Parameter(
+                th.full((self.attend_heads,), float(raw_init), dtype=th.float32)
+            )
+
+    def _transform_beta(self, raw_beta: th.Tensor) -> th.Tensor:
+        if self.beta_transform == "none":
+            return raw_beta
+        return F.softplus(raw_beta)
+
+    def get_beta_values(self) -> th.Tensor:
+        if self.beta_mode == "fixed":
+            return self.beta_fixed.view(1)
+        beta = self._transform_beta(self.beta_param)
+        if beta.dim() == 0:
+            return beta.view(1)
+        return beta
+
+    def _get_head_beta(self, head_index: int, device, dtype) -> th.Tensor:
+        beta_values = self.get_beta_values().to(device=device, dtype=dtype)
+        if beta_values.numel() == 1:
+            return beta_values.view(1, 1, 1)
+        return beta_values[head_index].view(1, 1, 1)
+
     def _others_index(self, agent_index: int):
         return [j for j in range(self.nagents) if j != agent_index]
 
-    def _get_mask_and_prior_rows(self, agent_index: int, batch_size: int, device):
+    def _get_mask_and_bias_rows(self, agent_index: int, batch_size: int, device):
         others = self._others_index(agent_index)
         mask_row = self.full_adj_mask[agent_index, others].view(1, 1, -1).to(device)
-        prior_row = self.full_edge_prior[agent_index, others].view(1, 1, -1).to(device)
-        return mask_row.expand(batch_size, 1, -1), prior_row.expand(batch_size, 1, -1)
+        bias_row = self.full_edge_bias[agent_index, others].view(1, 1, -1).to(device)
+        return mask_row.expand(batch_size, 1, -1), bias_row.expand(batch_size, 1, -1)
 
-    def _apply_attention_structure(self, scaled_attend_logits, agent_index: int):
+    def _apply_attention_structure(self, scaled_attend_logits, agent_index: int, head_index: int = 0):
         batch_size = scaled_attend_logits.shape[0]
         device = scaled_attend_logits.device
-        mask_row, prior_row = self._get_mask_and_prior_rows(agent_index, batch_size, device)
+        mask_row, bias_row = self._get_mask_and_bias_rows(agent_index, batch_size, device)
 
         if self.attention_mode == "full":
             return scaled_attend_logits
@@ -132,17 +203,10 @@ class MaskedAttentionCritic(nn.Module):
         if self.attention_mode == "mask":
             return structured_logits
 
-        if self.edge_prior_scale == 0.0:
-            return structured_logits
+        beta = self._get_head_beta(head_index, device=device, dtype=scaled_attend_logits.dtype)
+        return structured_logits + beta * bias_row.to(dtype=scaled_attend_logits.dtype)
 
-        if self.prior_bias_mode == "add":
-            prior_bias = prior_row
-        else:
-            prior_bias = th.log(prior_row.clamp_min(self.prior_bias_eps))
-
-        return structured_logits + self.edge_prior_scale * prior_bias
-
-    def _masked_attention(self, selector, keys, values, agent_index):
+    def _masked_attention(self, selector, keys, values, agent_index, head_index):
         batch_size = selector.shape[0]
         if len(keys) == 0:
             head_dim = selector.shape[-1]
@@ -156,7 +220,11 @@ class MaskedAttentionCritic(nn.Module):
             th.stack(keys).permute(1, 2, 0),
         )
         scaled_attend_logits = attend_logits / np.sqrt(keys[0].shape[1])
-        structured_logits = self._apply_attention_structure(scaled_attend_logits, agent_index)
+        structured_logits = self._apply_attention_structure(
+            scaled_attend_logits,
+            agent_index=agent_index,
+            head_index=head_index,
+        )
 
         attend_weights = F.softmax(structured_logits, dim=2)
         other_values = (th.stack(values).permute(1, 2, 0) * attend_weights).sum(dim=2)
@@ -180,8 +248,8 @@ class MaskedAttentionCritic(nn.Module):
         all_attend_logits = [[] for _ in range(len(agents))]
         all_attend_probs = [[] for _ in range(len(agents))]
 
-        for curr_head_keys, curr_head_values, curr_head_selectors in zip(
-            all_head_keys, all_head_values, all_head_selectors
+        for head_index, (curr_head_keys, curr_head_values, curr_head_selectors) in enumerate(
+            zip(all_head_keys, all_head_values, all_head_selectors)
         ):
             for i, a_i, selector in zip(range(len(agents)), agents, curr_head_selectors):
                 keys = [k for j, k in enumerate(curr_head_keys) if j != a_i]
@@ -191,6 +259,7 @@ class MaskedAttentionCritic(nn.Module):
                     keys=keys,
                     values=values,
                     agent_index=a_i,
+                    head_index=head_index,
                 )
                 other_all_values[i].append(other_values)
                 all_attend_logits[i].append(attend_logits)

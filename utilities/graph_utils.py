@@ -9,6 +9,8 @@ DEFAULT_MASK_FILENAME = "adj_mask.npy"
 DEFAULT_PRIOR_FILENAME = "edge_prior.npy"
 DEFAULT_RANK_FILENAME = "edge_rank.npy"
 
+VALID_PRIOR_BIAS_MODES = {"add", "identity", "log", "zscore"}
+
 
 def fully_connected_mask(n_agents: int) -> np.ndarray:
     mask = np.ones((n_agents, n_agents), dtype=np.float32)
@@ -102,6 +104,43 @@ def load_graph(
     prior = maybe_symmetrize(prior, symmetrize_prior, mode="mean")
     prior = normalize_prior(prior, mask)
     return mask.astype(np.float32), prior.astype(np.float32)
+
+
+def build_prior_bias_matrix(
+    prior: np.ndarray,
+    mask: np.ndarray,
+    mode: str = "add",
+    eps: float = 1e-6,
+) -> np.ndarray:
+    mode = str(mode).lower()
+    if mode not in VALID_PRIOR_BIAS_MODES:
+        raise ValueError(
+            f"Unsupported prior bias mode: {mode}. Valid modes: {sorted(VALID_PRIOR_BIAS_MODES)}"
+        )
+
+    prior = np.asarray(prior, dtype=np.float32)
+    mask = (np.asarray(mask, dtype=np.float32) > 0).astype(np.float32)
+    working = prior * mask
+
+    if mode in {"add", "identity"}:
+        bias = working
+    elif mode == "log":
+        bias = np.log(np.clip(working, eps, None)) * mask
+    else:  # zscore
+        bias = np.zeros_like(working, dtype=np.float32)
+        for i in range(working.shape[0]):
+            valid = mask[i] > 0
+            if valid.sum() <= 1:
+                continue
+            row = working[i, valid]
+            mean = row.mean()
+            std = row.std()
+            if std < eps:
+                continue
+            bias[i, valid] = (row - mean) / std
+
+    np.fill_diagonal(bias, 0.0)
+    return bias.astype(np.float32)
 
 
 def graph_density(mask: np.ndarray) -> float:

@@ -6,13 +6,15 @@ import yaml
 from tensorboardX import SummaryWriter
 
 from environments.var_voltage_control.voltage_control_env import VoltageControl
-from models.maac_masked import MaskedMAAC
 from utilities.trainer import PGTrainer
+from models.maac_masked import MaskedMAAC
 from utilities.util import convert, dict2str
 
 
 VALID_ATTENTION_MODES = ["full", "mask", "mask_prior"]
-VALID_PRIOR_BIAS_MODES = ["add", "log"]
+VALID_PRIOR_BIAS_MODES = ["add", "identity", "log", "zscore"]
+VALID_BETA_MODES = ["fixed", "learnable_scalar", "learnable_head"]
+VALID_BETA_TRANSFORMS = ["none", "softplus"]
 
 
 def build_parser():
@@ -27,9 +29,13 @@ def build_parser():
     parser.add_argument("--graph-mask-path", type=str, default=None)
     parser.add_argument("--edge-prior-path", type=str, default=None)
     parser.add_argument("--attention-mode", type=str, choices=VALID_ATTENTION_MODES, default=None)
-    parser.add_argument("--edge-prior-scale", type=float, default=None)
     parser.add_argument("--prior-bias-mode", type=str, choices=VALID_PRIOR_BIAS_MODES, default=None)
     parser.add_argument("--prior-bias-eps", type=float, default=None)
+    parser.add_argument("--beta-mode", type=str, choices=VALID_BETA_MODES, default=None)
+    parser.add_argument("--beta-init", type=float, default=None)
+    parser.add_argument("--beta-transform", type=str, choices=VALID_BETA_TRANSFORMS, default=None)
+    # Backward-compatible alias from v2.
+    parser.add_argument("--edge-prior-scale", type=float, default=None)
     parser.add_argument("--symmetrize-mask", action="store_true")
     parser.add_argument("--symmetrize-prior", action="store_true")
     parser.add_argument("--disable-full-attention-fallback", action="store_true")
@@ -46,14 +52,24 @@ def ensure_dir(path):
     os.makedirs(path, exist_ok=True)
 
 
+def get_effective_beta_init(cfg):
+    if "beta_init" in cfg and cfg["beta_init"] is not None:
+        return cfg["beta_init"]
+    return cfg.get("edge_prior_scale", 0.0)
+
+
 def build_experiment_tag(cfg):
     mode = cfg["attention_mode"]
     if mode == "full":
         return "fullattn"
     if mode == "mask":
         return "maskonly"
-    scale = str(cfg["edge_prior_scale"]).replace(".", "p")
-    return f"maskprior-{cfg['prior_bias_mode']}-s{scale}"
+
+    beta_mode = cfg.get("beta_mode", "fixed")
+    bias_mode = cfg.get("prior_bias_mode", "log")
+    beta_value = str(get_effective_beta_init(cfg)).replace(".", "p")
+    return f"maskprior-{bias_mode}-{beta_mode}-b{beta_value}"
+
 
 
 def main():
@@ -96,15 +112,27 @@ def main():
         alg_config_dict["edge_prior_path"] = argv.edge_prior_path
     if argv.attention_mode is not None:
         alg_config_dict["attention_mode"] = argv.attention_mode
-    if argv.edge_prior_scale is not None:
-        alg_config_dict["edge_prior_scale"] = argv.edge_prior_scale
     if argv.prior_bias_mode is not None:
         alg_config_dict["prior_bias_mode"] = argv.prior_bias_mode
     if argv.prior_bias_eps is not None:
         alg_config_dict["prior_bias_eps"] = argv.prior_bias_eps
+    if argv.beta_mode is not None:
+        alg_config_dict["beta_mode"] = argv.beta_mode
+    if argv.beta_transform is not None:
+        alg_config_dict["beta_transform"] = argv.beta_transform
+    if argv.beta_init is not None:
+        alg_config_dict["beta_init"] = argv.beta_init
+    if argv.edge_prior_scale is not None:
+        # Backward-compatible CLI alias.
+        alg_config_dict["beta_init"] = argv.edge_prior_scale
+        alg_config_dict["edge_prior_scale"] = argv.edge_prior_scale
+
     alg_config_dict["symmetrize_mask"] = argv.symmetrize_mask
     alg_config_dict["symmetrize_prior"] = argv.symmetrize_prior
     alg_config_dict["full_attention_fallback"] = not argv.disable_full_attention_fallback
+
+    # Keep a backward-compatible alias in saved configs for easier comparison to v2.
+    alg_config_dict["edge_prior_scale"] = get_effective_beta_init(alg_config_dict)
 
     log_name = "-".join(
         [
